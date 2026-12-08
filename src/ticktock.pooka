@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Ticktock times the work behind a request: when it reached each step,
+//// how many database queries it ran and how long they took. It sends the
+//// summary to the browser in a `Server-Timing` header, where developer
+//// tools show it, and forwards timing events to a Tattle bus.
+////
+//// A `Recorder` collects one request's timeline. `timed` makes one for
+//// each request and adds the header to the response:
+////
+//// ```pooka
+//// module main
+////
+//// import pooka/http
+//// import pooka/otp
+//// import ticktock
+////
+//// main() {
+////   let handler = ticktock.timed(fn(_request: http.Request, recorder) {
+////     otp.sleep(5)
+////     ticktock.mark(recorder, "Loaded the basket")
+////     ticktock.query(recorder, "books", "select", 1200, False)
+////     http.text(200, "Your basket")
+////   })
+////   let assert Ok(request) = http.get("http://127.0.0.1:8000/basket")
+////   let assert Some(timing) = handler(request).header("server-timing")
+////   echo timing
+//// }
+//// ```
+////
+//// Norman repositories report their queries with
+//// `repository.observed(ticktock.queries(recorder))`. Only table and
+//// operation names and times are kept; SQL and values never are.
+
+module ticktock
+
+import norman
+import pooka/float
+import pooka/http
+import pooka/int
+import pooka/list
+import pooka/otp
+import pooka/time
+import tattle
+
+/// One request's timeline as it grows. Record from the process that made
+/// it, or from processes it starts while it is running.
+class Recorder(state: otp.Key(Timeline), started: time.Instant)
+
+/// A step and when it happened, in microseconds since the start.
+class Mark(label: String, at_us: Int)
+
+/// What a recorder saw: the time so far, the steps in order, and the
+/// queries: how many, how long in all, and how many failed.
+class Timeline(
+  elapsed_us: Int,
+  marks: List(Mark),
+  queries: Int,
+  query_us: Int,
+  failed_queries: Int
+)
+
+/// What a request span tells a Tattle bus: only the method.
+class Request(method: String)
+
+/// Start a timeline now.
+start() -> Recorder {
+  let state: otp.Key(Timeline) = otp.key("ticktock")
+  otp.put(state, Timeline(0, [], 0, 0, 0))
+  Recorder(state, time.monotonic_now())
+}
+
+/// Note that the work reached a step.
+mark(recorder: Recorder, label: String) -> Nil {
+  let at = _since(recorder)
+  _update(recorder, fn(timeline: Timeline) {
+    Timeline(
+      timeline.elapsed_us,
+      list.append(timeline.marks, Mark(label, at)),
+      timeline.queries,
+      timeline.query_us,
+      timeline.failed_queries
+    )
+  })
+}
+
+/// Note a finished query on `table`, which took `elapsed_us`
+/// microseconds. It joins the timeline as `table operation`.
+query(
+  recorder: Recorder,
+  table: String,
+  operation: String,
+  elapsed_us: Int,
+  failed: Bool
+) -> Nil {
+  let at = _since(recorder)
+  let label = match failed {
+    True -> table + " " + operation + " (failed)"
+    False -> table + " " + operation
+  }
+  _update(recorder, fn(timeline: Timeline) {
+    Timeline(
+      timeline.elapsed_us,
+      list.append(timeline.marks, Mark(label, at)),
+      timeline.queries + 1,
+      timeline.query_us + int.max(elapsed_us, 0),
+      match failed {
+        True -> timeline.failed_queries + 1
+        False -> timeline.failed_queries
+      }
+    )
+  })
+}
+
+/// The timeline so far.
+read(recorder: Recorder) -> Timeline {
+  let elapsed = _since(recorder)
+  match otp.get(recorder.state) {
+    Some(found) -> Timeline(
+      elapsed,
+      found.marks,
+      found.queries,
+      found.query_us,
+      found.failed_queries
+    )
+    None -> Timeline(elapsed, [], 0, 0, 0)
+  }
+}
+
+/// A `Server-Timing` header value: the whole request as `app`, and the
+/// queries as `db` with their count, in milliseconds.
+server_timing(timeline: Timeline) -> String {
+  let app = "app;dur=" + _milliseconds(timeline.elapsed_us)
+  match timeline.queries {
+    0 -> app
+    count -> app + ", db;dur=" + _milliseconds(timeline.query_us) + ";desc=\"" + int.to_string(
+      count
+    ) + _plural(count, " query", " queries") + "\""
+  }
+}
+
+/// Serve `handler` with a recorder for each request, and add the
+/// `Server-Timing` header to its response.
+timed(
+  handler: fn(http.Request, Recorder) -> http.Response
+) -> fn(http.Request) -> http.Response {
+  fn(request: http.Request) {
+    let recorder = start()
+    let response = handler(request, recorder)
+    let timeline = read(recorder)
+    otp.erase(recorder.state)
+    response.with_header("server-timing", server_timing(timeline))
+  }
+}
+
+/// An observer for Norman repositories that records each finished query
+/// in the recorder.
+queries(recorder: Recorder) -> fn(norman.Event) -> Nil {
+  fn(event: norman.Event) {
+    match event.stage {
+      norman.EventStage.Start -> Nil
+      norman.EventStage.Stop -> query(
+        recorder,
+        event.table,
+        event.operation,
+        event.elapsed_ms * 1000,
+        False
+      )
+      norman.EventStage.Failed -> query(
+        recorder,
+        event.table,
+        event.operation,
+        event.elapsed_ms * 1000,
+        True
+      )
+    }
+  }
+}
+
+/// An observer for Norman repositories that sends each event to a Tattle
+/// bus, as `norman.query.start`, `norman.query.stop`, `norman.query.error`,
+/// or the same under `norman.transaction`.
+forward_queries(bus: tattle.Bus(norman.Event)) -> fn(norman.Event) -> Nil {
+  fn(event: norman.Event) {
+    let phase = match event.stage {
+      norman.EventStage.Start -> "start"
+      norman.EventStage.Stop -> "stop"
+      norman.EventStage.Failed -> "error"
+    }
+    let family = match event.operation {
+      "transaction" -> "transaction"
+      _ -> "query"
+    }
+    let _ = tattle.emit(bus, ["norman", family, phase], event)
+    Nil
+  }
+}
+
+/// Serve `handler` inside a Tattle span named `http.request`, with the
+/// method as its metadata. Bodies, headers and paths stay out of it.
+spans(
+  bus: tattle.Bus(Request),
+  handler: fn(http.Request) -> http.Response
+) -> fn(http.Request) -> http.Response {
+  fn(request: http.Request) {
+    tattle.span(
+      bus,
+      ["http", "request"],
+      Request(http.method_to_string(request.method)),
+      fn() { handler(request) }
+    )
+  }
+}
+
+_update(recorder: Recorder, change: fn(Timeline) -> Timeline) -> Nil {
+  match otp.get(recorder.state) {
+    Some(found) -> otp.put(recorder.state, change(found))
+    None -> Nil
+  }
+}
+
+_since(recorder: Recorder) -> Int {
+  let seconds = recorder.started.duration_until(time.monotonic_now()).as_seconds()
+  float.round(seconds * 1000000.0)
+}
+
+// Microseconds as milliseconds with one decimal: 1250 is `1.3`.
+_milliseconds(microseconds: Int) -> String {
+  let assert Ok(tenths) = int.divide(int.max(microseconds, 0) + 50, 100)
+  let assert Ok(whole) = int.divide(tenths, 10)
+  int.to_string(whole) + "." + int.to_string(tenths % 10)
+}
+
+_plural(count: Int, one: String, many: String) -> String {
+  match count {
+    1 -> one
+    _ -> many
+  }
+}

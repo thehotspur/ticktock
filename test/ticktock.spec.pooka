@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module ticktock_test
+
+import norman
+import pooka/http
+import pooka/list
+import pooka/otp
+import pooka/string
+import tattle
+import ticktock.{Mark, Timeline}
+
+_request() -> http.Request {
+  let assert Ok(request) = http.get("http://127.0.0.1:8000/basket")
+  request
+}
+
+test "marks and queries join the timeline in order" {
+  let recorder = ticktock.start()
+  ticktock.mark(recorder, "Read the session")
+  ticktock.query(recorder, "books", "select", 1500, False)
+  ticktock.query(recorder, "orders", "insert", 500, True)
+  otp.sleep(2)
+  let timeline = ticktock.read(recorder)
+  assert list.map(timeline.marks, fn(mark: Mark) { mark.label }) == [
+    "Read the session",
+    "books select",
+    "orders insert (failed)",
+  ]
+  assert timeline.queries == 2
+  assert timeline.query_us == 2000
+  assert timeline.failed_queries == 1
+  assert timeline.elapsed_us >= 2000
+  let assert [first, second, ..] = timeline.marks
+  assert first.at_us <= second.at_us
+}
+
+test "the Server-Timing header gives milliseconds with one decimal" {
+  assert ticktock.server_timing(Timeline(12345, [], 0, 0, 0)) == "app;dur=12.3"
+  assert ticktock.server_timing(Timeline(12345, [], 1, 2049, 0)) == "app;dur=12.3, db;dur=2.0;desc=\"1 query\""
+  assert ticktock.server_timing(Timeline(999, [], 3, 950, 0)) == "app;dur=1.0, db;dur=1.0;desc=\"3 queries\""
+}
+
+test "timed handlers send the header" {
+  let handler = ticktock.timed(fn(_, recorder) {
+    ticktock.query(recorder, "books", "select", 3000, False)
+    http.text(200, "ok")
+  })
+  let assert Some(header) = handler(_request()).header("server-timing")
+  assert string.starts_with(header, "app;dur=")
+  assert string.ends_with(header, ", db;dur=3.0;desc=\"1 query\"")
+}
+
+test "Norman events become queries" {
+  let recorder = ticktock.start()
+  let observe = ticktock.queries(recorder)
+  observe(norman.Event("books", "all", norman.EventStage.Start, 0))
+  observe(norman.Event("books", "all", norman.EventStage.Stop, 4))
+  observe(norman.Event("books", "insert", norman.EventStage.Failed, 1))
+  let timeline = ticktock.read(recorder)
+  assert timeline.queries == 2
+  assert timeline.query_us == 5000
+  assert timeline.failed_queries == 1
+}
+
+test "Norman events are forwarded to Tattle by family and phase" {
+  let seen: otp.Subject(List(String)) = otp.new_subject()
+  let bus = tattle.new().attach(
+    "test",
+    ["norman"],
+    fn(event: tattle.Event(norman.Event)) {
+      otp.send(seen, event.name)
+    }
+  )
+  let forward = ticktock.forward_queries(bus)
+  forward(norman.Event("books", "all", norman.EventStage.Stop, 2))
+  forward(norman.Event("", "transaction", norman.EventStage.Failed, 2))
+  assert otp.receive(seen, 1000) == Some(["norman", "query", "stop"])
+  assert otp.receive(seen, 1000) == Some(["norman", "transaction", "error"])
+}
+
+test "request spans carry only the method" {
+  let seen: otp.Subject(#(tattle.Phase, String)) = otp.new_subject()
+  let bus = tattle.new().attach(
+    "test",
+    ["http"],
+    fn(event: tattle.Event(ticktock.Request)) {
+      otp.send(seen, #(event.phase, event.metadata.method))
+    }
+  )
+  let handler = ticktock.spans(bus, fn(_) { http.text(200, "ok") })
+  assert handler(_request()).status == 200
+  assert otp.receive(seen, 1000) == Some(#(tattle.Phase.Start, "GET"))
+  assert otp.receive(seen, 1000) == Some(#(tattle.Phase.Stop, "GET"))
+}
+
+test "a recorder can be written from a process it started" {
+  let recorder = ticktock.start()
+  let done: otp.Subject(Nil) = otp.new_subject()
+  otp.spawn(fn() {
+    ticktock.mark(recorder, "background step")
+    otp.send(done, Nil)
+  })
+  let assert Some(Nil) = otp.receive(done, 1000)
+  assert list.map(ticktock.read(recorder).marks, fn(mark: Mark) { mark.label }) == [
+    "background step",
+  ]
+}
